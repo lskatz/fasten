@@ -24,13 +24,18 @@
 extern crate fasten;
 extern crate statistical;
 extern crate getopts;
+extern crate threadpool;
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::io::BufRead;
+use std::io;
 //use std::f32;
 use std::f64;
+use std::sync::mpsc::channel;
 
+use threadpool::ThreadPool;
 use fasten::fasten_base_options;
 use fasten::fasten_base_options_matches;
 use fasten::logmsg;
@@ -48,97 +53,179 @@ fn main(){
     }
 
     let each_read :bool=matches.opt_present("each-read");
+    let num_cpus:usize = {
+        let requested_cpus:usize = if matches.opt_present("numcpus") {
+            matches.opt_str("numcpus")
+                .expect("ERROR parsing --numcpus")
+                .parse()
+                .expect("ERROR: numcpus is not an integer")
+        } else {
+            1
+        };
+        if requested_cpus == 0 {
+            logmsg("WARNING: --numcpus cannot be 0. Resetting to 1.");
+            1
+        } else {
+            requested_cpus
+        }
+    };
 
     let filename = "/dev/stdin";
     
     // Header
     if each_read {
-        each_read_metrics(&filename);
+        each_read_metrics(&filename, num_cpus);
     } else {
-        summary_metrics(&filename);
+        summary_metrics(&filename, num_cpus);
     }
 }
 
-fn each_read_metrics(filename: &str) {
+fn each_read_metrics(filename: &str, num_cpus: usize) {
     println!("readID\treadLength\tavgQual");
     
-    let mut num_lines   :u64      = 0;
-
     // read the file
     let my_file = File::open(&filename).expect("Could not open file");
     let my_buffer=BufReader::new(my_file);
-    for line in my_buffer.lines() {
-        num_lines+=1;
-        let mod_line = num_lines % 4;
+    let mut buffer_iter = my_buffer.lines();
 
-        match mod_line {
-            1 => {
-                let id = line.expect("Expected an ID line");
-                // remove the @
-                print!("{}\t",&id[1..]);
-            }
-            2 => {
-                let my_read_length=line.expect("Expected a sequence line").len() as f64;
-                print!("{}\t",my_read_length);
-            }
-            0 => {
-                let qual_line=line.expect("Expected a qual line");
-                
-                let my_qual_vec: Vec<u8> = qual_line.into_bytes();
-                let my_avg_qual = avg_qual(&my_qual_vec, 33);
-                println!("{:.2}",my_avg_qual);
-            }
-            _ => {
-
-            }
+    if num_cpus <= 1 {
+        while let Some((id, seq, qual)) = next_fastq_record(&mut buffer_iter) {
+            let read_id = id.strip_prefix('@').unwrap_or(&id);
+            let my_avg_qual = avg_qual(qual.as_bytes(), 33);
+            println!("{}\t{}\t{:.2}", read_id, seq.len(), my_avg_qual);
         };
+        return;
     }
 
+    let pool = ThreadPool::new(num_cpus);
+    let (tx, rx) = channel::<(u64, String, usize, f64)>();
+    let mut read_index: u64 = 0;
+
+    while let Some((id, seq, qual)) = next_fastq_record(&mut buffer_iter) {
+        let tx2 = tx.clone();
+        let this_read_index = read_index;
+        read_index += 1;
+        pool.execute(move || {
+            let read_id = id.strip_prefix('@').unwrap_or(&id).to_string();
+            let my_avg_qual = avg_qual(qual.as_bytes(), 33);
+            tx2.send((this_read_index, read_id, seq.len(), my_avg_qual))
+                .expect("ERROR: could not send each-read metrics from worker");
+        });
+    }
+
+    pool.join();
+    drop(tx);
+
+    let mut results_by_index: BTreeMap<u64, (String, usize, f64)> = BTreeMap::new();
+    let mut next_index_to_print: u64 = 0;
+    for (read_idx, read_id, read_length, my_avg_qual) in rx {
+        results_by_index.insert(read_idx, (read_id, read_length, my_avg_qual));
+        while let Some((id, len, avgq)) = results_by_index.remove(&next_index_to_print) {
+            println!("{}\t{}\t{:.2}", id, len, avgq);
+            next_index_to_print += 1;
+        }
+    }
 }
 
-fn summary_metrics(filename: &str) {
+fn summary_metrics(filename: &str, num_cpus: usize) {
     println!("totalReadLength\tnumReads\tavgReadLength\tavgQual");
     
-    let mut read_length :Vec<f64> = vec![];
-    let mut read_qual   :Vec<u8>  = vec![];
-    let mut num_lines   :u64   =0;
-
     // read the file
     let my_file = File::open(&filename).expect("Could not open file");
     let my_buffer=BufReader::new(my_file);
-    for line in my_buffer.lines() {
-        num_lines+=1;
-        let mod_line = num_lines % 4;
+    let mut buffer_iter = my_buffer.lines();
 
-        match mod_line {
-            2 => {
-                let my_read_length=line.expect("Expected a sequence line").len() as f64;
-                read_length.push(my_read_length);
-            }
-            0 => {
-                let qual_line=line.expect("Expected a qual line");
-                
-                let my_qual_vec: Vec<u8> = qual_line.into_bytes();
-                read_qual.extend(my_qual_vec.into_iter());
-            }
-            _ => {
+    if num_cpus <= 1 {
+        let mut read_length :Vec<f64> = vec![];
+        let mut read_qual   :Vec<u8>  = vec![];
 
-            }
-        };
+        while let Some((_id, seq, qual)) = next_fastq_record(&mut buffer_iter) {
+            read_length.push(seq.len() as f64);
+            read_qual.extend(qual.into_bytes().into_iter());
+        }
+        let num_reads = read_length.len() as u64;
+        let total_length = read_length.iter().fold(0.0,|a,&b| a+b);
+        let avg_read_length = if num_reads == 0 {0.0} else {total_length as f64 / num_reads as f64};
+        println!("{}\t{}\t{}\t{:.2}", total_length, num_reads, avg_read_length, avg_qual(&read_qual, 33));
+        return;
     }
-    let num_reads :u64 = num_lines / 4;
-    let total_length = read_length.iter().fold(0.0,|a,&b| a+b);
 
-    let mut summary_metrics=vec![total_length.to_string(),num_reads.to_string()];
+    let pool = ThreadPool::new(num_cpus);
+    let (tx, rx) = channel::<(u64, f64, u64)>();
+    let mut num_reads:u64 = 0;
 
-    let total_length_str = (total_length as f64/num_reads as f64).to_string();
-    let total_qual_str = format!("{:.2}", avg_qual(&read_qual, 33));
+    while let Some((_id, seq, qual)) = next_fastq_record(&mut buffer_iter) {
+        num_reads += 1;
+        let tx2 = tx.clone();
+        pool.execute(move || {
+            tx2.send((seq.len() as u64, sum_qual_error_probability(qual.as_bytes(), 33), qual.len() as u64))
+                .expect("ERROR: could not send summary metrics from worker");
+        });
+    }
 
-    summary_metrics.push(total_length_str);
-    summary_metrics.push(total_qual_str.to_string());
+    pool.join();
+    drop(tx);
 
-    // summary metrics
-    println!("{}", summary_metrics.join("\t"));
+    let mut total_length:u64 = 0;
+    let mut total_qual_error_probability:f64 = 0.0;
+    let mut total_qual_bases:u64 = 0;
+    for (read_length, qual_error_probability, qual_len) in rx {
+        total_length += read_length;
+        total_qual_error_probability += qual_error_probability;
+        total_qual_bases += qual_len;
+    }
+
+    let avg_read_length = if num_reads == 0 {0.0} else {total_length as f64 / num_reads as f64};
+    let avg_qual_score = avg_qual_from_error_probability_sum(total_qual_error_probability, total_qual_bases);
+    println!("{}\t{}\t{}\t{:.2}", total_length, num_reads, avg_read_length, avg_qual_score);
+}
+
+fn next_fastq_record<I>(buffer_iter: &mut I) -> Option<(String, String, String)>
+where
+    I: Iterator<Item = io::Result<String>>,
+{
+    let id = match buffer_iter.next() {
+        Some(line) => line.expect("Expected an ID line"),
+        None => return None,
+    };
+
+    let seq = buffer_iter
+        .next()
+        .expect("Expected a sequence line")
+        .expect("Expected a sequence line");
+    buffer_iter
+        .next()
+        .expect("Expected a plus line")
+        .expect("Expected a plus line");
+    let qual = buffer_iter
+        .next()
+        .expect("Expected a qual line")
+        .expect("Expected a qual line");
+
+    Some((id, seq, qual))
+}
+
+fn avg_qual_from_error_probability_sum(sum_error_probability: f64, total_bases: u64) -> f64 {
+    if total_bases == 0 {
+        return 0.0;
+    }
+    let avg_error_probability = sum_error_probability / total_bases as f64;
+    -10.0 * avg_error_probability.log10()
+}
+
+fn sum_qual_error_probability(qual: &[u8], ascii_base: u8) -> f64 {
+    if qual.is_empty() {
+        return 0.0;
+    }
+
+    let ten: f64 = 10.0;
+    let mut prob: [f64; 256] = [0.0; 256];
+    for byte_value in (ascii_base as usize)..256 {
+        let phred: f64 = (byte_value - ascii_base as usize) as f64;
+        prob[byte_value] = ten.powf(-phred / 10.0);
+    }
+
+    qual.iter().map(|&q| prob[q as usize]).sum()
 }
 
 /// Calculates average quality value from a vector of quality bytes
