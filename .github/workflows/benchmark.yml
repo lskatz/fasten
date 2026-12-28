@@ -1,6 +1,6 @@
 on: push
 env:
-  CACHE_NUMBER: 3
+  CACHE_NUMBER: 4
 
 name: benchmarking
 
@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: conda-incubator/setup-miniconda@v3
         with:
-          miniconda-version: latest
+          miniconda-version: py310_26.9.4-1
           auto-update-conda: true
           python-version: ${{ matrix.python-version }}
           channels: bioconda,conda-forge
@@ -80,7 +80,7 @@ jobs:
           sudo apt-get install -y qtwayland5 tree
       - uses: conda-incubator/setup-miniconda@v3
         with:
-          miniconda-version: latest
+          miniconda-version: py310_26.9.4-1
           auto-update-conda: true
           python-version: ${{ matrix.python-version }}
           channels: bioconda,conda-forge
