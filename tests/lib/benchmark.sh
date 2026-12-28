@@ -8,7 +8,7 @@ set -u
 # but in the cloud, boost it to ten
 num_runs=1000 
 # How many times to multiply the four reads file to make a large one
-multiplier=10
+multiplier=1000
 
 if [[ -z ${thisDir+x} ]]; then
   echo "ERROR: \$thisDir needs to be set up in a shell script, and then this library should be sourced."
@@ -30,12 +30,18 @@ large_sorted="$thisDir/../testdata/shuffled.sorted.fastq.gz"
 
 largest="$thisDir/../testdata/shuffled.sorted.largest.fastq.gz"
 
+# If we are debugging, then delete derived files
+if [[ ! -z "${FASTEN_DEBUG+x}" ]]; then
+  rm -vf $large_R1 $large_R2 $large_interleaved $large_sorted $largest
+fi
+
 if [[ ! -s $large_R1 || ! -s $large_R2 ]]; then
   R1_content=`cat $R1`;
   R2_content=`cat $R2`;
   for i in `seq 1 $multiplier`; do 
     echo "$R1_content"
   done | seqkit rename > $large_R1
+
   for i in `seq 1 $multiplier`; do 
     echo "$R2_content"
   done | seqkit rename > $large_R2
@@ -54,12 +60,12 @@ fi
 if [[ ! -s $largest ]]; then
   # Create largest sorted file if not present
   for i in `seq 1 $multiplier`; do
-    for j in `seq 1 $multiplier`; do
-      for k in `seq 1 $multiplier`; do
+    #for j in `seq 1 $multiplier`; do
+      #for k in `seq 1 $multiplier`; do
         cat $large_sorted
-      done
-    done
-  done > $largest
+      #done
+    #done
+  done | seqkit rename > $largest
 fi
 
 which bbnorm.sh
