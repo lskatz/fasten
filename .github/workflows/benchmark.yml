@@ -11,7 +11,7 @@ jobs:
     outputs:
       scripts: ${{ steps.set.outputs.scripts }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
         with:
           path: fasten
       - id: set
@@ -37,7 +37,7 @@ jobs:
         os: ["ubuntu-latest"]
         python-version: ["3.10"]
     steps:
-      - uses: conda-incubator/setup-miniconda@v3
+      - uses: conda-incubator/setup-miniconda@v4
         with:
           miniconda-version: py310_26.9.4-1
           auto-update-conda: true
@@ -47,7 +47,7 @@ jobs:
           activate-environment: benchmarking
           use-only-tar-bz2: true # IMPORTANT: This needs to be set for caching to work properly!
       - name: Cache conda
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: cache-conda
         with:
           path: ${{ env.CONDA }}/envs/benchmarking
@@ -78,7 +78,7 @@ jobs:
       - name: apt
         run:  |
           sudo apt-get install -y qtwayland5 tree
-      - uses: conda-incubator/setup-miniconda@v3
+      - uses: conda-incubator/setup-miniconda@v4
         with:
           miniconda-version: py310_26.9.4-1
           auto-update-conda: true
@@ -88,7 +88,7 @@ jobs:
           activate-environment: benchmarking 
           use-only-tar-bz2: true # IMPORTANT: This needs to be set for caching to work properly!
       - name: Cache conda
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: cache-conda
         with:
           path: ${{ env.CONDA }}/envs/benchmarking
@@ -115,7 +115,7 @@ jobs:
         run:  |
           which seqkit
           tree -d
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
         with:
           path: fasten
       #- uses: actions-rs/toolchain@v1
@@ -146,7 +146,7 @@ jobs:
           name=$(basename "${{ matrix.script }}" .sh)
           echo "artifact=benchmark-results.${{ matrix.os }}.${{ matrix.python-version }}.$name" >> $GITHUB_OUTPUT
       - name: save benchmark results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.art.outputs.artifact }}
           path: fasten/tests/hyperfine
@@ -162,7 +162,7 @@ jobs:
         python-version: ["3.10"]
     steps:
       - name: Download artifacts for this combo
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: benchmark-results.${{ matrix.os }}.${{ matrix.python-version }}.*
           path: collected
@@ -179,7 +179,7 @@ jobs:
           python3 -c "import os; from PIL import Image; import math; files = [os.path.join(dp, f) for dp, dn, fn in os.walk('collected') for f in fn if f.endswith('.png')]; n = len(files); cols = min(4, n); rows = math.ceil(n / cols); imgs = [Image.open(f) for f in files]; w, h = imgs[0].size if imgs else (100, 100); grid = Image.new('RGB', (cols * w, rows * h), 'white'); [grid.paste(imgs[i], ((i % cols) * w, (i // cols) * h)) for i in range(n)]; grid.save('collected/grid.png')"
           echo "Grid image saved as $image"
       - name: Upload combined artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-results.${{ matrix.os }}.${{ matrix.python-version }}.ALL
           path: collected
