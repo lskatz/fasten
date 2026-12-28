@@ -117,6 +117,11 @@ except `fasten_convert`.
 Executables are benchmarked under [GitHub Actions](https://github.com/lskatz/fasten/actions/workflows/benchmark.yml).
 A CI artifact is generated, and a composite image is available in the compressed file.
 
+Here is the benchmark for v0.9.11
+
+<img width="4000" height="1800" alt="grid" src="https://github.com/user-attachments/assets/3e82e4aa-7e1d-4e37-b7f5-5d308be34b5f" />
+
+
 ## Etymology
 
 Many of these scripts have inspiration from the fastx toolkit, and I wanted to make a `fasty` which was already the name of a bioinformatics program.
