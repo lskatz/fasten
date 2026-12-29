@@ -207,7 +207,7 @@ fn trim_worker(seq:Seq, suggested_first_base:usize, suggested_last_base:usize, a
     let mut first_base = 0;
     // The last position is either the last_base parameter
     // or the last position in the string, whichever is less.
-    let mut last_base = seq.seq.len()-1;
+    let mut last_base = seq.seq.len();
 
     // Make note of what is trimmed
     let mut description = String::new();

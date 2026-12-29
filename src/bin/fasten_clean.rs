@@ -151,6 +151,7 @@ fn avg_quality(qual: &str) -> f32 {
 
 /// Trim the ends of reads with low quality
 fn trim(seq: &String, qual: &String, min_qual: u8) -> (String,String) {
+
     let offset_min_qual = min_qual + 33;
     let qual_bytes = qual.as_bytes();
     

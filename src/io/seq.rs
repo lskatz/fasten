@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::clone::Clone;
+//use std::io;
 
 #[test]
 /// Test whether a cleanable sequence is instantiated
@@ -83,11 +84,109 @@ fn test_fastq_round_trip() {
 /// A sequence struct that contains the ID, sequence, and quality cigar line
 #[derive(Debug)]
 pub struct Seq {
+  /// id: No leading FASTQ marker, no trailing newline
   pub id:     String,
+  /// seq: No trailing newline or carriage return
+  /// seq.len() represents the number of bases
+  /// seq coordinates are zero-based, half-open intervals
   pub seq:    String,
+  /// qual: No trailing newline or carriage return
+  /// qual scores are phred + 33 encoded
+  /// qual.len() represents the number of quality scores (should equal seq.len())
   pub qual:   String,
+  /// follows the same convention as id
   pub pairid: String,
   pub thresholds: HashMap<String,f32>,
+}
+
+/// Seq implementation
+impl Seq {
+    /// Return the number of bases in this read.
+    pub fn len(&self) -> usize {
+        self.seq.len()
+    }
+
+    /// Determine whether the sequence is empty.
+    pub fn is_empty(&self) -> bool {
+        self.seq.is_empty()
+    }
+
+    /// Check whether sequence and quality lengths agree.
+    pub fn has_matching_lengths(&self) -> bool {
+        self.seq.len() == self.qual.len()
+    }
+
+    /// Check for printable Phred+33 quality characters.
+    pub fn has_valid_qualities(&self) -> bool {
+        self.qual.bytes().all(|q| (33..=126).contains(&q))
+    }
+
+    /// extract the interval from a sequence and its corresponding quality string.
+    pub fn trim_to(&mut self, start: usize, end: usize) {
+        assert!(self.has_matching_lengths(),
+                "Sequence and quality lengths differ");
+
+        assert!(start <= end && end <= self.len(),
+                "Invalid trimming coordinates");
+
+        assert!(self.seq.is_ascii() && self.qual.is_ascii(),
+                "Expected ASCII sequence and quality");
+
+        self.seq.truncate(end);
+        self.qual.truncate(end);
+
+        self.seq.drain(..start);
+        self.qual.drain(..start);
+    }
+
+    /// Trim low-quality bases from both ends of a read.
+    pub fn trim_quality(&mut self, min_qual: u8) {
+        //assert!(min_qual <= 93, &format!("Invalid Phred quality: {}", &min_qual));
+
+        let cutoff = min_qual + 33;
+        let qualities = self.qual.as_bytes();
+
+        let start = qualities.iter()
+            .position(|&q| q >= cutoff);
+
+        let end = qualities.iter()
+            .rposition(|&q| q >= cutoff);
+
+        match (start, end) {
+            (Some(start), Some(end)) => {
+                self.trim_to(start, end + 1);
+            },
+            _ => {
+                self.trim_to(0, 0);
+            }
+        }
+    }
+
+    /* TODO
+    /// Write one FASTQ record, including its final newline. E.g.,
+    /// 
+    /// ```rust
+    /// let stdout = io::stdout();
+    /// let mut writer = io::BufWriter::new(stdout.lock());
+    /// for seq in fastq_reader {
+    ///     seq.write_fastq(&mut writer)?;
+    /// }
+    /// writer.flush()?;
+    /// ```
+    /// 
+    pub fn write_fastq<W: Write>(
+        &self,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        writeln!(
+            writer,
+            "@{}\n{}\n+\n{}",
+            self.id,
+            self.seq,
+            self.qual
+        )
+    }
+    */
 }
 
 /// A sequence that can be cleaned
@@ -117,16 +216,15 @@ pub trait Cleanable{
 impl Cleanable for Seq {
     /// Make a new cleanable sequence object
     fn new (id: &str, seq: &str, qual: &str) -> Seq{
-        let id_copy = Self::sanitize_id(&id);
         let mut thresholds = HashMap::new();
         thresholds.insert("min_avg_qual".to_string(),20.0);
         thresholds.insert("min_length".to_string(),100.0);
         thresholds.insert("min_trim_qual".to_string(),20.0);
 
         return Seq{
-            id:     id_copy,
-            seq:    seq.to_string(),
-            qual:   qual.to_string(),
+            id:     Self::sanitize_id(id),
+            seq:    chomp(seq).to_string(),
+            qual:   chomp(qual).to_string(),
             pairid: String::new(),
             thresholds: thresholds,
         };
@@ -143,27 +241,15 @@ impl Cleanable for Seq {
         return false;
     }
     /// Create a sequence object from a string.
-    /// TODO make it more like the careful method than quick.
+    /// TODO make a 'careful' version to take care of, e.g., >4 lined entries.
     fn from_str (seq_str: &str) -> Seq {
         let mut lines = seq_str.lines();
         let id = lines.next().expect("Could not parse ID");
         let seq = lines.next().expect("Could not parse sequence");
-        lines.next().expect("Could not parse +");
-        let qual_opt = lines.next();
-        if qual_opt == None {
-            return Seq::blank();
-        }
-        let qual = qual_opt.expect("Could not read the qual line");
-
-        // TODO try to guess the pair ID, e.g., replace /1 with /2
-
-        return Seq{
-            id:       Self::sanitize_id(id),
-            seq:      seq.to_string(),
-            qual:     qual.to_string(),
-            pairid:   String::new(),
-            thresholds: HashMap::new(),
-        }
+        let _plus= lines.next().expect("Could not parse +");
+        let qual = lines.next().expect("Could not parse quality");
+        
+        return Self::new(id, seq, qual);
     }
 
     /// Read an identifier and return a cleaned version,
@@ -281,6 +367,13 @@ impl Clone for Seq {
             thresholds: self.thresholds.clone(),
         }
     }
+}
+
+/// Remove trailing line endings without allocating another string.
+/// This is just like the perl function chomp.
+#[inline]
+fn chomp(s: &str) -> &str {
+    s.trim_end_matches(&['\r', '\n'][..])
 }
 
 /// Format a FASTQ entry from an identifier, sequence, and quality string.
