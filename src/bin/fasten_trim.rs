@@ -30,18 +30,20 @@
 //! ```bash
 //! cat file.fastq | fasten_trim -l -5 > trimmed.fastq
 //! ```
+//! 
+//! ## Retain at most the first 100 bases
 //!
-//! ## Keep a maximum of 100bp with blunt-end trimming on the right side
-//! 
 //! ```bash
-//! cat file.fastq | fasten_trim -l 99 > trimmed.fastq
+//! fasten_trim -l 100 < file.fastq > trimmed.fastq
 //! ```
-//! 
-//! ## Blunt-end trim 5bp from the left side
-//! 
+//!
+//! ## Remove five bases from the left
+//!
 //! ```bash
-//! cat file.fastq | fasten_trim -f 4  > trimmed.fastq
+//! fasten_trim -f 5 < file.fastq > trimmed.fastq
 //! ```
+//!
+//! Reads with no remaining nucleotides are silently discarded.
 //! 
 //! # Usage
 //! 
@@ -92,12 +94,10 @@ extern crate getopts;
 extern crate threadpool;
 
 use std::fs::File;
-use std::io::BufReader;
 use std::cmp::{min,max};
 use std::process::exit;
 
 use std::collections::HashMap;
-use std::io::BufRead;
 
 use fasten::fasten_base_options;
 use fasten::fasten_base_options_matches;
@@ -105,14 +105,14 @@ use fasten::logmsg;
 use fasten::reverse_complement;
 use fasten::io::fastq;
 use fasten::io::seq::Seq;
-use fasten::io::seq::format_fastq;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 
 fn main(){
     let mut opts = fasten_base_options();
 
     // script-specific options
-    opts.optopt("f","first-base","The first base to keep (default: 0)","INT");
-    opts.optopt("l","last-base","The last base to keep (default: 0)","INT");
+    opts.optopt("f","first-base","The first base to keep, zero-based inclusive (default: 0)","INT");
+    opts.optopt("l","last-base","Exclusive right boundary. Zero means end of read (default: 0)","INT");
     opts.optopt("a","adapterseqs","fasta file of adapters","path/to/file.fa");
 
     let matches = fasten_base_options_matches("Blunt-end trims using 0-based coordinates", opts);
@@ -138,9 +138,11 @@ fn main(){
 
         // read the adapter sequences from the fasta file
         adapters = read_fasta(&adapterseqs)
-            .values()
-            .map(|x| x.to_string())
+            .into_values()
             .collect();
+
+        // Ensure that the analysis is reproducible by a simple sort.
+        adapters.sort();
     }
     
     //if matches.opt_present("verbose") { 
@@ -190,52 +192,84 @@ fn main(){
     let my_file = File::open("/dev/stdin").expect("Could not open file");
     let my_buffer=BufReader::new(my_file);
     let fastq_reader = fastq::FastqReader::new(my_buffer);
-    let fastq_iter  = fastq_reader.into_iter();
-    for seq in fastq_iter {
 
-        let trimmed:String = trim_worker(seq, first_base, last_base, &adapters);
-        println!("{}", trimmed);
+    // Buffer fastq output
+    let stdout  = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+
+    for seq in fastq_reader {
+        // Pay attention to reads that are at least one nt long
+        if let Some(trimmed) = trim_worker(
+            seq,
+            first_base,
+            last_base,
+            &adapters,
+        ) {
+            trimmed.write_fastq(&mut writer)
+                .expect("ERROR: Could not write fastq entry");
+        }
     }
+
+    writer.flush()
+        .expect("ERROR: could not flush fastq output");
+
 }
 
-/// Trim a set of fastq entries and send it to a channel
-fn trim_worker(seq:Seq, suggested_first_base:usize, suggested_last_base:usize, adapters:&Vec<String> ) -> String {
+/// Trim adapters and blunt ends from a FASTQ record.
+///
+/// Coordinates are zero-based and half-open [first_base, last_base).
+/// A suggested last base of zero means no right-hand restriction.
+///
+/// Returns None if trimming removes the entire sequence.
+fn trim_worker(
+    mut seq: Seq,
+    suggested_first_base: usize,
+    suggested_last_base: usize,
+    adapters: &[String],
+) -> Option<Seq> {
 
-    // In this function, keep track of where the first and
-    // last base would be trimmed with a simple marker.
-    // Most instances of the word "trimming" in this function is just moving first_base and last_base.
+    // Initially retain the entire sequence.
     let mut first_base = 0;
-    // The last position is either the last_base parameter
-    // or the last position in the string, whichever is less.
-    let mut last_base = seq.seq.len();
+    let mut last_base = seq.len();
 
-    // Make note of what is trimmed
+    // Record trimming information for the FASTQ header.
     let mut description = String::new();
 
-    // First, run the adapter trimming, before any blunt end trimming
-
-    // First, detect if there are any adapters in the sequence
-    // If there are, then trim the sequence at the adapter
+    // Identify adapter trimming coordinates.
     for adapter in adapters {
         let adapter_length = adapter.len();
-        
-        // If the adapter is longer than the sequence, skip it: it won't exist in the sequence as a whole adapter.
-        if adapter_length >= seq.seq.len() {
+
+        // Ignore empty adapters and adapters longer than the read.
+        if adapter_length == 0 || adapter_length > seq.len() {
             continue;
         }
-        
-        // Check if the adapter is at the beginning of the sequence
-        for i in 0..seq.seq.len()-adapter_length {
-            if &seq.seq[i..adapter_length+i] == adapter {
-                first_base = adapter_length + i;
-                description.push_str(&format!(" trimmed_adapter_fwd={}", &adapter));
+
+        // An adapter spanning the entire read leaves nothing to retain.
+        if adapter_length == seq.len() && seq.seq == *adapter {
+            return None;
+        }
+
+        // Search for forward adapters, retaining the most
+        // inward trimming coordinate across all matches.
+        for position in 0..seq.len() - adapter_length {
+            let adapter_end = position + adapter_length;
+
+            if &seq.seq[position..adapter_end] == adapter {
+                first_base = max(first_base, adapter_end);
+
+                description.push_str(
+                    &format!(" trimmed_adapter_fwd={}", adapter)
+                );
             }
         }
 
-        // Check if the revcom is at the end of the sequence
-        let revcom = reverse_complement(&adapter);
+        // Check whether the reverse complement is a suffix.
+        let revcom = reverse_complement(adapter);
+
         if seq.seq.ends_with(&revcom) {
-            last_base = min(last_base, seq.len() - adapter_length);
+            let adapter_start = seq.len() - adapter_length;
+
+            last_base = min(last_base, adapter_start);
 
             description.push_str(
                 &format!(" trimmed_adapter_rev={}", revcom)
@@ -243,38 +277,38 @@ fn trim_worker(seq:Seq, suggested_first_base:usize, suggested_last_base:usize, a
         }
     }
 
-    // Next, run the blunt end trimming.
-    // Take the maximum between the suggested left trim and the current left trim.
-    // If the left trim is longer than the sequence length, then omit a warning and do not trim.
+    // Apply the requested left-hand trimming coordinate.
     first_base = max(first_base, suggested_first_base);
-    if first_base >= seq.seq.len() {
-        logmsg("Warning: the left trim is longer than the sequence length.  Skipping.");
-        first_base = 0;
+
+    // Apply the requested right-hand trimming coordinate.
+    // Zero retains the existing convention of no restriction.
+    if suggested_last_base > 0 {
+        last_base = min(last_base, suggested_last_base);
     }
 
-    // Take the minimum between the suggested right trim and the current right trim.
-    // If the last base is less than 1, then omit a warning and do not trim.
-    last_base = {
-        if suggested_last_base == 0 {
-            last_base
-        } else {
-            min(last_base, suggested_last_base)
-        }
-    };
-    if last_base < 1 {
-        logmsg("Warning: the right trim is longer than the sequence length.  Skipping.");
-        last_base = seq.seq.len()-1;
+    // Silently discard reads with no remaining nucleotides.
+    // This also handles overlapping adapters, crossed coordinates,
+    // empty sequences and excessive left-hand trimming.
+    if first_base >= last_base {
+        return None;
     }
 
-    description.push_str(&format!(" trimmed_left={} trimmed_right={}", first_base, last_base-1));
+    // Record the inclusive coordinates of the retained bases.
+    description.push_str(
+        &format!(
+            " trimmed_left={} trimmed_right={}",
+            first_base,
+            last_base - 1
+        )
+    );
 
-    let sequence: &str = &seq.seq[first_base..last_base];
-    let quality: &str  = &seq.qual[first_base..last_base];
-    let id: &str       = &format!("{}{}", seq.id, description);
+    // Trim sequence and quality together using Seq.
+    seq.trim_to(first_base, last_base);
 
-    let trimmed = format_fastq(id, sequence, quality);
+    // Append trimming information to the existing identifier.
+    seq.id.push_str(&description);
 
-    return trimmed;
+    Some(seq)
 }
 
 // Taken from https://medium.com/bioinformatics-with-rust/how-to-read-a-fasta-file-9472b77589f7
