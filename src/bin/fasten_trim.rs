@@ -105,6 +105,7 @@ use fasten::logmsg;
 use fasten::reverse_complement;
 use fasten::io::fastq;
 use fasten::io::seq::Seq;
+use fasten::io::seq::format_fastq;
 
 fn main(){
     let mut opts = fasten_base_options();
@@ -267,10 +268,12 @@ fn trim_worker(seq:Seq, suggested_first_base:usize, suggested_last_base:usize, a
 
     description.push_str(&format!(" trimmed_left={} trimmed_right={}", first_base, last_base-1));
 
-    let sequence = &seq.seq[first_base..last_base];
-    let quality  = &seq.qual[first_base..last_base];
+    let sequence: &str = &seq.seq[first_base..last_base];
+    let quality: &str  = &seq.qual[first_base..last_base];
+    let id: &str       = &format!("{}{}", seq.id, description);
 
-    let trimmed = format!("{}{}\n{}\n+\n{}", seq.id, description, sequence, quality);
+    let trimmed = format_fastq(id, sequence, quality);
+
     return trimmed;
 }
 

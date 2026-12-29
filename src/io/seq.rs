@@ -117,7 +117,7 @@ impl Cleanable for Seq {
         // TODO try to guess the pair ID, e.g., replace /1 with /2
 
         return Seq{
-            id:       id.to_string(),
+            id:       Self::sanitize_id(id),
             seq:      seq.to_string(),
             qual:     qual.to_string(),
             pairid:   String::new(),
@@ -223,16 +223,7 @@ impl Cleanable for Seq {
     }
 
     fn to_string(&self) -> String {
-        let mut entry = String::new();
-        if self.id.len() > 0 && self.id.chars().nth(0).expect("Seq ID was not set") != '@' {
-            entry.push('@');
-        }
-        entry.push_str(self.id.trim());
-        entry.push_str("\n");
-        entry.push_str(self.seq.trim());
-        entry.push_str("\n+\n");
-        entry.push_str(&self.qual.trim());
-        return entry;
+        format_fastq(&self.id, &self.seq, &self.qual)
     }
     fn print(&self) -> () {
         println!("{}",self.to_string());
@@ -251,3 +242,13 @@ impl Clone for Seq {
     }
 }
 
+/// Format a FASTQ entry from an identifier, sequence, and quality string.
+///
+/// The identifier must not include the FASTQ @ prefix.
+/// Returns a four-line FASTQ entry without a trailing newline.
+pub fn format_fastq(id: &str, seq: &str, qual: &str) -> String {
+    let seq = seq.trim_end_matches(&['\r', '\n'][..]);
+    let qual = qual.trim_end_matches(&['\r', '\n'][..]);
+
+    format!("@{}\n{}\n+\n{}", id, seq, qual)
+}

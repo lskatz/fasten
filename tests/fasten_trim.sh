@@ -3,14 +3,16 @@
 set -e
 
 INPUT=testdata/four_reads.pe.fastq;
-#reads_not_trimmed=$(./target/debug/fasten_trim < $INPUT )
-#original_reads=$(cat $INPUT)
-#if [ "$reads_not_trimmed" != "$original_reads" ]; then
-  #echo "ERROR running fasten_trim with no trimming options, ie not trimming and keeping output the same as input."
-  #exit 1
-#fi
 
-onebase=$(./target/debug/fasten_trim --first-base 3 --last-base 4 < $INPUT | perl -lane 'print if($i++ % 4 == 1);' |awk 'NR > 1 { printf "_"; } { printf $1; } END { printf "\n"; }')
+# Verify that FASTQ identifiers retain their leading @
+./target/debug/fasten_trim < "$INPUT" | \
+  perl -ne 'if ($. % 4 == 1 && !/^@/) {
+    print STDERR "ERROR: missing @ on line $.\n";
+    exit 1;
+  }'
+
+onebase=$(./target/debug/fasten_trim --first-base 3 --last-base 4 < "$INPUT" | \
+  perl -lane 'push @bases, $F[0] if $. % 4 == 2; END { print join "_", @bases }')
 shouldbe="T_T_G_A_C_A_C_A"
 if [ "$onebase" != "$shouldbe" ]; then
   echo "ERROR trimming to the third base"
