@@ -323,45 +323,9 @@ impl Seq {
         )
     }
     */
-}
-
-/// A sequence that can be cleaned
-pub trait Cleanable{
-    /// Make a blank sequence object.
-    fn blank () -> Seq;
-    /// Determine if it is a blank sequence.
-    fn is_blank (&self) -> bool;
-    /// Make a seq object from a String.
-    fn from_str (seq_str: &str) -> Seq;
-    /// sanitize an identifier string
-    fn sanitize_id(id: &str) -> String;
-    /// lower any low quality base to a zero and "N"
-    fn lower_ambiguity_q(&mut self) -> ();
-    /// Trim sequences based on quality
-    fn trim(&mut self)  -> ();
-    /// Reports bool whether the read passes thresholds.
-    fn is_high_quality(&mut self) -> bool; 
-    /// Make a String object
-    fn to_string(&self) -> String;
-    /// Print the result of to_string()
-    fn print(&self)     -> ();
-}
-
-impl Cleanable for Seq {
-    /// Make a blank sequence object.
-    fn blank () -> Seq{
-        return Seq::new("","","");
-    }
-    /// Determine if it is a blank sequence.
-    fn is_blank (&self) -> bool {
-        if self.seq.len() == 0 && self.qual.len() == 0 {
-            return true;
-        }
-        return false;
-    }
     /// Create a sequence object from a string.
     /// TODO make a 'careful' version to take care of, e.g., >4 lined entries.
-    fn from_str (seq_str: &str) -> Seq {
+    pub fn from_str (seq_str: &str) -> Seq {
         let mut lines = seq_str.lines();
         let id = lines.next().expect("Could not parse ID");
         let seq = lines.next().expect("Could not parse sequence");
@@ -373,39 +337,85 @@ impl Cleanable for Seq {
 
     /// Read an identifier and return a cleaned version,
     /// e.g., removing @ in a fastq identifier.
-    fn sanitize_id(id: &str) -> String {
+    pub fn sanitize_id(id: &str) -> String {
         id.strip_prefix('@').unwrap_or(id).trim().to_string()
     }
+    /// Make a blank sequence object.
+    pub fn blank () -> Seq{
+        return Seq::new("","","");
+    }
+    /// Determine if it is a blank sequence.
+    pub fn is_blank (&self) -> bool {
+        if self.is_empty() && self.qual.is_empty() {
+            return true;
+        }
+        return false;
+    }
+    pub fn to_string(&self) -> String {
+        format_fastq(&self.id, &self.seq, &self.qual)
+    }
+    pub fn print(&self) -> () {
+        println!("{}",self.to_string());
+    }
+}
+
+/// A sequence that can be cleaned
+pub trait Cleanable{
+    /// lower any low quality base to a zero and "N"
+    fn lower_ambiguity_q(&mut self) -> ();
+    /// Trim sequences based on quality
+    fn trim(&mut self)  -> ();
+    /// Reports bool whether the read passes thresholds.
+    fn is_high_quality(&self) -> bool; 
+}
+
+impl Cleanable for Seq {
         
 
-    /// Alter any ambiguity site with a quality=0
-    fn lower_ambiguity_q(&mut self){
-        let zero_score:char  = 33 as char;
-        let low_score :char  = (33 + 0) as u8 as char;
+    /// Replace ambiguous nucleotides with uppercase N and
+    /// assign them a Phred quality score of zero.
+    fn lower_ambiguity_q(&mut self) {
+        // Each nucleotide must have a corresponding quality score.
+        assert!(
+            self.has_matching_lengths(),
+            "Sequence and quality lengths differ"
+        );
 
-        let mut low_qual_idx = vec![false; self.seq.len()];
-        // First find the indices b/c it is so slow to
-        // edit a string in-place one char at a time.
-        for (i,nt) in self.seq.chars().enumerate(){
-            if nt == 'N' || nt == 'n' || self.qual.chars().nth(i).expect("Expected a char") < low_score {
-                low_qual_idx[i] = true;
+        // We will be working with individual bytes, so ensure
+        // each character occupies exactly one byte.
+        assert!(
+            self.seq.is_ascii() && self.qual.is_ascii(),
+            "Expected ASCII sequence and quality"
+        );
+
+        // Phred+33 encoding represents a quality score of zero as '!'.
+        const ZERO_QUALITY: u8 = b'!';
+
+        // Take ownership of the existing strings and convert them
+        // into mutable byte vectors without copying their contents.
+        let mut sequence = std::mem::take(&mut self.seq).into_bytes();
+        let mut qualities = std::mem::take(&mut self.qual).into_bytes();
+
+        // Examine each nucleotide and its corresponding quality score.
+        for (nucleotide, quality) in sequence.iter_mut().zip(qualities.iter_mut()) {
+
+            // Identify ambiguous nucleotides or qualities below Q0.
+            let is_ambiguous = *nucleotide == b'N' || *nucleotide == b'n';
+            let is_invalid_quality = *quality < ZERO_QUALITY;
+
+            // Normalize the nucleotide and assign a quality score of zero.
+            if is_ambiguous || is_invalid_quality {
+                *nucleotide = b'N';
+                *quality = ZERO_QUALITY;
             }
         }
-        
-        let mut new_seq =String::new();
-        let mut new_qual=String::new();
-        for (i,nt) in self.seq.chars().enumerate(){
-            if low_qual_idx[i] {
-                new_seq.push('N');
-                new_qual.push(zero_score);
-            } else{
-                new_seq.push(nt);
-                new_qual.push_str(&self.qual[i..i+1]);
-            }
-        }
 
-        self.seq=new_seq;
-        self.qual=new_qual;
+        // Convert the modified byte vectors back into strings.
+        // This reuses the original memory allocations.
+        self.seq = String::from_utf8(sequence)
+            .expect("Invalid UTF-8 in sequence");
+        self.qual = String::from_utf8(qualities)
+            .expect("Invalid UTF-8 in quality string");
     }
 
     /// Trim the ends of reads with low quality
@@ -419,7 +429,7 @@ impl Cleanable for Seq {
     }
 
     /// Reports bool whether the read passes thresholds.
-    fn is_high_quality(&mut self) -> bool {
+    fn is_high_quality(&self) -> bool {
         let min_length = self.thresholds
             .get("min_length")
             .copied()
@@ -444,12 +454,6 @@ impl Cleanable for Seq {
         }
     }
 
-    fn to_string(&self) -> String {
-        format_fastq(&self.id, &self.seq, &self.qual)
-    }
-    fn print(&self) -> () {
-        println!("{}",self.to_string());
-    }
 } 
 
 /// Remove trailing line endings without allocating another string.
