@@ -54,7 +54,6 @@ use std::io::BufReader;
 use fasten::fasten_base_options;
 use fasten::fasten_base_options_matches;
 use fasten::io::fastq;
-use fasten::io::seq::Cleanable;
 use fasten::io::seq::Seq;
 use fasten::logmsg;
 

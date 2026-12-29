@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-//use std::io;
+use std::fmt;
+use std::io::{self, Write};
 
 /// Error probabilities for Phred scores 0-93.
 /// Computed at compile time.
@@ -28,6 +29,52 @@ const fn generate_phred_error_probabilities() -> [f64; 94] {
 const HIGH_QUALITY_MIN_AVG_QUAL: f32 = 20.0;
 const HIGH_QUALITY_MIN_LENGTH: f32 = 100.0;
 const HIGH_QUALITY_MIN_TRIM_QUAL: f32 = 20.0;
+
+#[test]
+/// Verify consistent FASTQ serialization across output methods.
+fn test_fastq_serialization() {
+    let read = Seq::new("read1", "ACGT", "IIII");
+
+    let expected = "@read1\nACGT\n+\nIIII";
+
+    // Standalone formatting function.
+    assert_eq!(
+        format_fastq("read1", "ACGT", "IIII"),
+        expected
+    );
+
+    // Display implementation.
+    assert_eq!(format!("{}", read), expected);
+
+    // Automatically provided ToString implementation.
+    assert_eq!(read.to_string(), expected);
+
+    // Write a complete record into an in-memory buffer.
+    let mut buffer = Vec::new();
+    read.write_fastq(&mut buffer).unwrap();
+
+    assert_eq!(
+        String::from_utf8(buffer).unwrap(),
+        "@read1\nACGT\n+\nIIII\n"
+    );
+}
+
+#[test]
+/// Verify exactly one newline separates consecutive records.
+fn test_multiple_fastq_records() {
+    let read1 = Seq::new("read1", "ACGT", "IIII");
+    let read2 = Seq::new("read2", "TGCA", "!!!!");
+
+    let mut buffer = Vec::new();
+
+    read1.write_fastq(&mut buffer).unwrap();
+    read2.write_fastq(&mut buffer).unwrap();
+
+    assert_eq!(
+        String::from_utf8(buffer).unwrap(),
+        "@read1\nACGT\n+\nIIII\n@read2\nTGCA\n+\n!!!!\n"
+    );
+}
 
 #[test]
 /// Verify the lookup table against the Phred formula.
@@ -156,6 +203,17 @@ fn test_fastq_round_trip() {
     assert_eq!(seq.to_string(), fastq);
 }
 
+#[test]
+/// See what happens with low scoring or invalid Q scores
+fn test_lower_ambiguity_q() {
+    let mut read = Seq::new("read1", "ACGTNn", "I!\" II");
+
+    read.lower_ambiguity_q();
+
+    assert_eq!(read.seq, "ANGNNN");
+    assert_eq!(read.qual, "I!\"!!!");
+}
+
 /// A sequence struct that contains the ID, sequence, and quality cigar line
 #[derive(Debug, Clone)]
 pub struct Seq {
@@ -174,7 +232,7 @@ pub struct Seq {
   pub thresholds: HashMap<String,f32>,
 }
 
-/// Seq implementation
+/// Seq implementation: construction and inspection
 impl Seq {
     pub fn new (id: &str, seq: &str, qual: &str) -> Self{
 
@@ -205,136 +263,6 @@ impl Seq {
     pub fn has_valid_qualities(&self) -> bool {
         self.qual.bytes().all(|q| (33..=126).contains(&q))
     }
-
-    /// extract the interval from a sequence and its corresponding quality string.
-    pub fn trim_to(&mut self, start: usize, end: usize) {
-        assert!(self.has_matching_lengths(),
-                "Sequence and quality lengths differ");
-
-        assert!(start <= end && end <= self.len(),
-                "Invalid trimming coordinates");
-
-        assert!(self.seq.is_ascii() && self.qual.is_ascii(),
-                "Expected ASCII sequence and quality");
-
-        self.seq.truncate(end);
-        self.qual.truncate(end);
-
-        self.seq.drain(..start);
-        self.qual.drain(..start);
-    }
-
-    /// Trim low-quality bases from both ends of a read.
-    pub fn trim_quality(&mut self, min_qual: u8) {
-        assert!(min_qual <= 93, "Invalid Phred quality: {}", &min_qual);
-
-        let cutoff = min_qual + 33;
-        let qualities = self.qual.as_bytes();
-
-        let start = qualities.iter()
-            .position(|&q| q >= cutoff);
-
-        let end = qualities.iter()
-            .rposition(|&q| q >= cutoff);
-
-        match (start, end) {
-            (Some(start), Some(end)) => {
-                self.trim_to(start, end + 1);
-            },
-            _ => {
-                self.trim_to(0, 0);
-            }
-        }
-    }
-
-    
-    /// Arithmetic mean of individual Phred quality scores.
-    /// Returns None for empty or invalid quality strings.
-    pub fn arithmetic_mean_phred(&self) -> Option<f64> {
-        if self.qual.is_empty() || !self.has_valid_qualities() {
-            return None;
-        }
-
-        let total: u64 = self.qual.bytes()
-            .map(|q| (q - 33) as u64)
-            .sum();
-
-        Some(total as f64 / self.qual.len() as f64)
-    }
-
-    /// Phred-scaled mean error probability.
-    /// Converts each Phred score to an error probability,
-    /// averages the probabilities, and converts back to Phred.
-    /// Returns None for empty or invalid quality strings.
-    pub fn phred_of_mean_error(&self) -> Option<f64> {
-        if self.qual.is_empty() || !self.has_valid_qualities() {
-            return None;
-        }
-
-        let total_error: f64 = self.qual.bytes()
-            .map(|q| PHRED_ERROR_PROBABILITIES[(q - 33) as usize])
-            .sum();
-
-        let mean_error = total_error / self.qual.len() as f64;
-
-        Some(-10.0 * mean_error.log10())
-    }
-
-    // This is how we'll move from the Cleanable constructor to just Seq.
-    /// Set thresholds for high-quality sequence filtering.
-    /// Standards set are HIGH_QUALITY_MIN_AVG_QUAL, HIGH_QUALITY_MIN_LENGTH, HIGH_QUALITY_MIN_TRIM_QUAL
-    pub fn set_high_quality_thresholds(&mut self) {
-        self.thresholds.insert(
-            "min_avg_qual".to_string(),
-            HIGH_QUALITY_MIN_AVG_QUAL
-        );
-        self.thresholds.insert(
-            "min_length".to_string(),
-            HIGH_QUALITY_MIN_LENGTH
-        );
-        self.thresholds.insert(
-            "min_trim_qual".to_string(),
-            HIGH_QUALITY_MIN_TRIM_QUAL
-        );
-    }
-
-    /* TODO
-    /// Write one FASTQ record, including its final newline. E.g.,
-    /// 
-    /// ```rust
-    /// let stdout = io::stdout();
-    /// let mut writer = io::BufWriter::new(stdout.lock());
-    /// for seq in fastq_reader {
-    ///     seq.write_fastq(&mut writer)?;
-    /// }
-    /// writer.flush()?;
-    /// ```
-    /// 
-    pub fn write_fastq<W: Write>(
-        &self,
-        writer: &mut W,
-    ) -> io::Result<()> {
-        writeln!(
-            writer,
-            "@{}\n{}\n+\n{}",
-            self.id,
-            self.seq,
-            self.qual
-        )
-    }
-    */
-    /// Create a sequence object from a string.
-    /// TODO make a 'careful' version to take care of, e.g., >4 lined entries.
-    pub fn from_str (seq_str: &str) -> Seq {
-        let mut lines = seq_str.lines();
-        let id = lines.next().expect("Could not parse ID");
-        let seq = lines.next().expect("Could not parse sequence");
-        let _plus= lines.next().expect("Could not parse +");
-        let qual = lines.next().expect("Could not parse quality");
-        
-        return Self::new(id, seq, qual);
-    }
-
     /// Read an identifier and return a cleaned version,
     /// e.g., removing @ in a fastq identifier.
     pub fn sanitize_id(id: &str) -> String {
@@ -346,35 +274,17 @@ impl Seq {
     }
     /// Determine if it is a blank sequence.
     pub fn is_blank (&self) -> bool {
-        if self.is_empty() && self.qual.is_empty() {
-            return true;
-        }
-        return false;
-    }
-    pub fn to_string(&self) -> String {
-        format_fastq(&self.id, &self.seq, &self.qual)
-    }
-    pub fn print(&self) -> () {
-        println!("{}",self.to_string());
+        self.is_empty() && self.qual.is_empty()
     }
 }
 
-/// A sequence that can be cleaned
-pub trait Cleanable{
-    /// lower any low quality base to a zero and "N"
-    fn lower_ambiguity_q(&mut self) -> ();
-    /// Trim sequences based on quality
-    fn trim(&mut self)  -> ();
-    /// Reports bool whether the read passes thresholds.
-    fn is_high_quality(&self) -> bool; 
-}
+/// Seq implementation: cleaning and trimming
+impl Seq {
 
-impl Cleanable for Seq {
-        
 
     /// Replace ambiguous nucleotides with uppercase N and
     /// assign them a Phred quality score of zero.
-    fn lower_ambiguity_q(&mut self) {
+    pub fn lower_ambiguity_q(&mut self) {
         // Each nucleotide must have a corresponding quality score.
         assert!(
             self.has_matching_lengths(),
@@ -419,7 +329,7 @@ impl Cleanable for Seq {
     }
 
     /// Trim the ends of reads with low quality
-    fn trim(&mut self) {
+    pub fn trim(&mut self) {
         let min_qual = self.thresholds
             .get("min_trim_qual")
             .copied()
@@ -428,8 +338,103 @@ impl Cleanable for Seq {
         self.trim_quality(min_qual);
     }
 
+    /// extract the interval from a sequence and its corresponding quality string.
+    pub fn trim_to(&mut self, start: usize, end: usize) {
+        assert!(self.has_matching_lengths(),
+                "Sequence and quality lengths differ");
+
+        assert!(start <= end && end <= self.len(),
+                "Invalid trimming coordinates");
+
+        assert!(self.seq.is_ascii() && self.qual.is_ascii(),
+                "Expected ASCII sequence and quality");
+
+        self.seq.truncate(end);
+        self.qual.truncate(end);
+
+        self.seq.drain(..start);
+        self.qual.drain(..start);
+    }
+
+    /// Trim low-quality bases from both ends of a read.
+    pub fn trim_quality(&mut self, min_qual: u8) {
+        assert!(min_qual <= 93, "Invalid Phred quality: {}", &min_qual);
+
+        let cutoff = min_qual + 33;
+        let qualities = self.qual.as_bytes();
+
+        let start = qualities.iter()
+            .position(|&q| q >= cutoff);
+
+        let end = qualities.iter()
+            .rposition(|&q| q >= cutoff);
+
+        match (start, end) {
+            (Some(start), Some(end)) => {
+                self.trim_to(start, end + 1);
+            },
+            _ => {
+                self.trim_to(0, 0);
+            }
+        }
+    }
+
+    // This is how we'll move from the Cleanable constructor to just Seq.
+    /// Set thresholds for high-quality sequence filtering.
+    /// Standards set are HIGH_QUALITY_MIN_AVG_QUAL, HIGH_QUALITY_MIN_LENGTH, HIGH_QUALITY_MIN_TRIM_QUAL
+    pub fn set_high_quality_thresholds(&mut self) {
+        self.thresholds.insert(
+            "min_avg_qual".to_string(),
+            HIGH_QUALITY_MIN_AVG_QUAL
+        );
+        self.thresholds.insert(
+            "min_length".to_string(),
+            HIGH_QUALITY_MIN_LENGTH
+        );
+        self.thresholds.insert(
+            "min_trim_qual".to_string(),
+            HIGH_QUALITY_MIN_TRIM_QUAL
+        );
+    }
+}
+
+/// Seq implementation: quality calculations
+impl Seq {
+    /// Arithmetic mean of individual Phred quality scores.
+    /// Returns None for empty or invalid quality strings.
+    pub fn arithmetic_mean_phred(&self) -> Option<f64> {
+        if self.qual.is_empty() || !self.has_valid_qualities() {
+            return None;
+        }
+
+        let total: u64 = self.qual.bytes()
+            .map(|q| (q - 33) as u64)
+            .sum();
+
+        Some(total as f64 / self.qual.len() as f64)
+    }
+
+    /// Phred-scaled mean error probability.
+    /// Converts each Phred score to an error probability,
+    /// averages the probabilities, and converts back to Phred.
+    /// Returns None for empty or invalid quality strings.
+    pub fn phred_of_mean_error(&self) -> Option<f64> {
+        if self.qual.is_empty() || !self.has_valid_qualities() {
+            return None;
+        }
+
+        let total_error: f64 = self.qual.bytes()
+            .map(|q| PHRED_ERROR_PROBABILITIES[(q - 33) as usize])
+            .sum();
+
+        let mean_error = total_error / self.qual.len() as f64;
+
+        Some(-10.0 * mean_error.log10())
+    }
+
+
     /// Reports bool whether the read passes thresholds.
-    fn is_high_quality(&self) -> bool {
+    pub fn is_high_quality(&self) -> bool {
         let min_length = self.thresholds
             .get("min_length")
             .copied()
@@ -453,8 +458,59 @@ impl Cleanable for Seq {
             None => false,
         }
     }
+}
+
+/// Seq implementation: input/output
+impl Seq {
+    /// Write one FASTQ record, including its final newline. E.g.,
+    /// 
+    /// ```rust
+    /// let stdout = io::stdout();
+    /// let mut writer = io::BufWriter::new(stdout.lock());
+    /// for seq in fastq_reader {
+    ///     seq.write_fastq(&mut writer)?;
+    /// }
+    /// writer.flush()?;
+    /// ```
+    /// 
+    pub fn write_fastq<W: Write>(
+        &self,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        writeln!(writer, "{}", self)
+    }
+    /// Create a sequence object from a string.
+    /// TODO make a 'careful' version to take care of, e.g., >4 lined entries.
+    pub fn from_str (seq_str: &str) -> Seq {
+        let mut lines = seq_str.lines();
+        let id = lines.next().expect("Could not parse ID");
+        let seq = lines.next().expect("Could not parse sequence");
+        let _plus= lines.next().expect("Could not parse +");
+        let qual = lines.next().expect("Could not parse quality");
+        
+        return Self::new(id, seq, qual);
+    }
+
+    pub fn print(&self) -> () {
+        println!("{}",self);
+    }
+
+
 
 } 
+
+/// Display a sequence as a four-line FASTQ record.
+/// Internally, redirects to format_fastq_into()
+impl fmt::Display for Seq {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        format_fastq_into(
+            formatter,
+            &self.id,
+            &self.seq,
+            &self.qual,
+        )
+    }
+}
 
 /// Remove trailing line endings without allocating another string.
 /// This is just like the perl function chomp.
@@ -468,5 +524,33 @@ fn chomp(s: &str) -> &str {
 /// The identifier must not include the FASTQ @ prefix.
 /// Returns a four-line FASTQ entry without a trailing newline.
 pub fn format_fastq(id: &str, seq: &str, qual: &str) -> String {
-    format!("@{}\n{}\n+\n{}", id, chomp(seq), chomp(qual))
+    // Reserve space for the record and its FASTQ formatting.
+    // The 5 additional bytes are for @, +, and three newline characters.
+    let mut record = String::with_capacity(
+        id.len() + seq.len() + qual.len() + 5
+    );
+    format_fastq_into(&mut record, id, seq, qual)
+        .expect("Could not format FASTQ record");
+    
+    return record;
+}
+
+/// Format a FASTQ record into a text destination.
+///
+/// The identifier excludes the leading FASTQ @ marker,
+/// but this function brings it back in.
+/// The record does not include a final newline.
+fn format_fastq_into<W: fmt::Write>(
+    writer: &mut W,
+    id: &str,
+    seq: &str,
+    qual: &str,
+) -> fmt::Result {
+    write!(
+        writer,
+        "@{}\n{}\n+\n{}",
+        id,
+        chomp(seq),
+        chomp(qual)
+    )
 }
