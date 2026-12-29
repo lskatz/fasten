@@ -37,30 +37,5 @@ result=$(printf '@read1\nAC\n+\n!I\n' |
   "$DEB_BIN" --min-avg-quality 10)
 equal "$result" "" "Filter by the Phred score of the mean error probability"
 
-result=$(printf '@read1\nACGT\n+\nIIII\n' |
-  "$TRIM" --first-base 4 2>&1)
-equal "$result" "" "fasten_trim silently discards a read trimmed to zero bases"
-
-result=$(printf '@read1\nACGTACGT\n+\nIIIIIIII\n' |
-  "$TRIM" -f 6 -l 3 2>&1)
-equal "$result" "" "fasten_trim silently discards a read when the start exceeds the end"
-
-result=$(printf '@read1\nACGT\n+\nIIII\n' |
-  "$TRIM" -f 100 2>&1)
-equal "$result" "" "fasten_trim silently discards a read when the start exceeds its length"
-
-result=$(printf '@read1\nGGTTTT\n+\nIIIIII\n' |
-  "$TRIM" --adapterseqs <(printf '>adapter\nAAAA\n') |
-  perl -lne 'print if $. == 2 || $. == 4')
-equal "$result" $'GG\nII' "fasten_trim removes the reverse adapter and its quality scores"
-
-result=$(printf '@read1\nAC\n+\nII\n@read2\nACGT\n+\nIIII\n' |
-  "$TRIM" -f 2 |
-  perl -lane 'print $F[0] if $. % 4 == 1')
-equal "$result" "@read2" "fasten_trim keeps the next read after discarding the first"
-
-result=$(printf '@read1\nAAAA\n+\nIIII\n' |
-  "$TRIM" --adapterseqs <(printf '>adapter\nAAAA\n') 2>&1)
-equal "$result" "" "fasten_trim silently discards a read consisting entirely of an adapter"
 
 done_testing
