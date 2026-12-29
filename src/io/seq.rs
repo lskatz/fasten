@@ -311,10 +311,10 @@ impl Seq {
 
             // Identify ambiguous nucleotides or qualities below Q0.
             let is_ambiguous = *nucleotide == b'N' || *nucleotide == b'n';
-            let is_invalid_quality = *quality < ZERO_QUALITY;
+            let is_low_quality = *quality <= ZERO_QUALITY;
 
             // Normalize the nucleotide and assign a quality score of zero.
-            if is_ambiguous || is_invalid_quality {
+            if is_ambiguous || is_low_quality {
                 *nucleotide = b'N';
                 *quality = ZERO_QUALITY;
             }
@@ -462,17 +462,29 @@ impl Seq {
 
 /// Seq implementation: input/output
 impl Seq {
-    /// Write one FASTQ record, including its final newline. E.g.,
-    /// 
+    /// Write a complete FASTQ record, including its final newline.
+    ///
+    /// # Examples
+    ///
     /// ```rust
+    /// use fasten::io::seq::Seq;
+    /// use std::io::{self, Write};
+    ///
+    /// let reads = vec![
+    ///     Seq::new("read1", "ACGT", "IIII"),
+    ///     Seq::new("read2", "TGCA", "!!!!"),
+    /// ];
+    ///
     /// let stdout = io::stdout();
     /// let mut writer = io::BufWriter::new(stdout.lock());
-    /// for seq in fastq_reader {
-    ///     seq.write_fastq(&mut writer)?;
+    ///
+    /// for read in reads {
+    ///     read.write_fastq(&mut writer)?;
     /// }
+    ///
     /// writer.flush()?;
+    /// # Ok::<(), io::Error>(())
     /// ```
-    /// 
     pub fn write_fastq<W: Write>(
         &self,
         writer: &mut W,
