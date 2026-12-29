@@ -1,6 +1,45 @@
 use std::collections::HashMap;
-use std::clone::Clone;
 //use std::io;
+
+/// Error probabilities for Phred scores 0-93.
+/// Computed at compile time.
+pub const PHRED_ERROR_PROBABILITIES: [f64; 94] =
+    generate_phred_error_probabilities();
+
+/// Generate a lookup table where P(Q) = 10^(-Q/10).
+const fn generate_phred_error_probabilities() -> [f64; 94] {
+    let mut probabilities = [0.0; 94];
+
+    // 10^(-1/10)
+    let factor = 0.7943282347242815;
+
+    probabilities[0] = 1.0;
+
+    let mut q = 1;
+    while q < probabilities.len() {
+        probabilities[q] = probabilities[q - 1] * factor;
+        q += 1;
+    }
+
+    probabilities
+}
+
+#[test]
+/// Verify the lookup table against the Phred formula.
+fn test_phred_error_probabilities() {
+    for q in 0..94 {
+        let expected = 10.0_f64.powf(-(q as f64) / 10.0);
+        let observed = PHRED_ERROR_PROBABILITIES[q];
+
+        let relative_error = ((observed - expected) / expected).abs();
+
+        assert!(
+            relative_error < 1e-12,
+            "Incorrect probability for Q{}: expected {}, observed {}",
+            q, expected, observed
+        );
+    }
+}
 
 #[test]
 /// Test whether a cleanable sequence is instantiated
@@ -24,6 +63,36 @@ fn test_cleanable() {
     cleanable.lower_ambiguity_q();
     cleanable.trim();
     assert!(cleanable.to_string() == "@MY_ID\nATNGG\n+\nAB!DE");
+}
+
+#[test]
+/// Test arithmetic and probability-based average qualities
+fn test_average_quality() {
+    let read = Seq::new("read1", "AC", "!I");
+
+    // Q0 and Q40
+    assert_eq!(read.arithmetic_mean_phred(), Some(20.0));
+
+    let avg = read.phred_of_mean_error().unwrap();
+    assert!((avg - 3.00986568387).abs() < 1e-8);
+
+    // Uniform quality scores should give the same result
+    let read = Seq::new("read2", "ACGT", "IIII");
+
+    assert_eq!(read.arithmetic_mean_phred(), Some(40.0));
+    assert!((read.phred_of_mean_error().unwrap() - 40.0).abs() < 1e-8);
+
+    // Empty read
+    let read = Seq::new("read3", "", "");
+
+    assert_eq!(read.arithmetic_mean_phred(), None);
+    assert_eq!(read.phred_of_mean_error(), None);
+
+    // Invalid quality character (space)
+    let read = Seq::new("read4", "AC", "I ");
+
+    assert_eq!(read.arithmetic_mean_phred(), None);
+    assert_eq!(read.phred_of_mean_error(), None);
 }
 
 #[test]
@@ -82,7 +151,7 @@ fn test_fastq_round_trip() {
 }
 
 /// A sequence struct that contains the ID, sequence, and quality cigar line
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Seq {
   /// id: No leading FASTQ marker, no trailing newline
   pub id:     String,
@@ -101,6 +170,16 @@ pub struct Seq {
 
 /// Seq implementation
 impl Seq {
+    pub fn new (id: &str, seq: &str, qual: &str) -> Self{
+
+        return Seq{
+            id:     Self::sanitize_id(id),
+            seq:    chomp(seq).to_string(),
+            qual:   chomp(qual).to_string(),
+            pairid: String::new(),
+            thresholds: HashMap::new(),
+        };
+    }
     /// Return the number of bases in this read.
     pub fn len(&self) -> usize {
         self.seq.len()
@@ -141,7 +220,7 @@ impl Seq {
 
     /// Trim low-quality bases from both ends of a read.
     pub fn trim_quality(&mut self, min_qual: u8) {
-        //assert!(min_qual <= 93, &format!("Invalid Phred quality: {}", &min_qual));
+        assert!(min_qual <= 93, "Invalid Phred quality: {}", &min_qual);
 
         let cutoff = min_qual + 33;
         let qualities = self.qual.as_bytes();
@@ -160,6 +239,39 @@ impl Seq {
                 self.trim_to(0, 0);
             }
         }
+    }
+
+    
+    /// Arithmetic mean of individual Phred quality scores.
+    /// Returns None for empty or invalid quality strings.
+    pub fn arithmetic_mean_phred(&self) -> Option<f64> {
+        if self.qual.is_empty() || !self.has_valid_qualities() {
+            return None;
+        }
+
+        let total: u64 = self.qual.bytes()
+            .map(|q| (q - 33) as u64)
+            .sum();
+
+        Some(total as f64 / self.qual.len() as f64)
+    }
+
+    /// Phred-scaled mean error probability.
+    /// Converts each Phred score to an error probability,
+    /// averages the probabilities, and converts back to Phred.
+    /// Returns None for empty or invalid quality strings.
+    pub fn phred_of_mean_error(&self) -> Option<f64> {
+        if self.qual.is_empty() || !self.has_valid_qualities() {
+            return None;
+        }
+
+        let total_error: f64 = self.qual.bytes()
+            .map(|q| PHRED_ERROR_PROBABILITIES[(q - 33) as usize])
+            .sum();
+
+        let mean_error = total_error / self.qual.len() as f64;
+
+        Some(-10.0 * mean_error.log10())
     }
 
     /* TODO
@@ -291,37 +403,12 @@ impl Cleanable for Seq {
 
     /// Trim the ends of reads with low quality
     fn trim(&mut self) {
-        let min_qual = *self.thresholds.entry("min_trim_qual".to_string())
-            .or_insert(0.0) as u8;
+        let min_qual = self.thresholds
+            .get("min_trim_qual")
+            .copied()
+            .unwrap_or(0.0) as u8;
 
-        let mut trim5=0;
-        let mut trim3=&self.qual.len()-0;
-        
-        // 5'
-        for qual in self.qual.chars(){
-            if qual as u8 - 33 < min_qual {
-                trim5+=1;
-            } else {
-                break;
-            }
-        }
-
-        // 3'
-        for qual in self.qual.chars().rev() {
-            if qual as u8  - 33 < min_qual {
-                trim3-=1;
-            } else {
-                break;
-            }
-        }
-        
-        if trim5 >= trim3 {
-            self.qual = String::new();
-            self.seq  = String::new();
-        } else {
-            self.qual = self.qual[trim5..trim3].to_string();
-            self.seq  = self.seq[trim5..trim3].to_string();
-        }
+        self.trim_quality(min_qual);
     }
 
     /// Reports bool whether the read passes thresholds.
@@ -357,18 +444,6 @@ impl Cleanable for Seq {
     }
 } 
 
-impl Clone for Seq {
-    fn clone(&self) -> Seq {
-        return Seq{
-            id:     self.id.clone(),
-            seq:    self.seq.clone(),
-            qual:   self.qual.clone(),
-            pairid: self.pairid.clone(),
-            thresholds: self.thresholds.clone(),
-        }
-    }
-}
-
 /// Remove trailing line endings without allocating another string.
 /// This is just like the perl function chomp.
 #[inline]
@@ -381,8 +456,5 @@ fn chomp(s: &str) -> &str {
 /// The identifier must not include the FASTQ @ prefix.
 /// Returns a four-line FASTQ entry without a trailing newline.
 pub fn format_fastq(id: &str, seq: &str, qual: &str) -> String {
-    let seq = seq.trim_end_matches(&['\r', '\n'][..]);
-    let qual = qual.trim_end_matches(&['\r', '\n'][..]);
-
-    format!("@{}\n{}\n+\n{}", id, seq, qual)
+    format!("@{}\n{}\n+\n{}", id, chomp(seq), chomp(qual))
 }

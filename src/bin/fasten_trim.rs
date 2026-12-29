@@ -234,12 +234,12 @@ fn trim_worker(seq:Seq, suggested_first_base:usize, suggested_last_base:usize, a
 
         // Check if the revcom is at the end of the sequence
         let revcom = reverse_complement(&adapter);
-        for i in 0..seq.seq.len()-adapter_length {
-            let end_slice: &str = &seq.seq[&seq.seq.len()-1 - adapter_length - i..].trim();
-            if end_slice == revcom {
-                last_base = seq.seq.len() - adapter_length - i;
-                description.push_str(&format!(" trimmed_adapter_rev={}", &revcom));
-            }
+        if seq.seq.ends_with(&revcom) {
+            last_base = min(last_base, seq.len() - adapter_length);
+
+            description.push_str(
+                &format!(" trimmed_adapter_rev={}", revcom)
+            );
         }
     }
 
