@@ -24,6 +24,11 @@ const fn generate_phred_error_probabilities() -> [f64; 94] {
     probabilities
 }
 
+/// Thresholds for high-quality sequence filtering.
+const HIGH_QUALITY_MIN_AVG_QUAL: f32 = 20.0;
+const HIGH_QUALITY_MIN_LENGTH: f32 = 100.0;
+const HIGH_QUALITY_MIN_TRIM_QUAL: f32 = 20.0;
+
 #[test]
 /// Verify the lookup table against the Phred formula.
 fn test_phred_error_probabilities() {
@@ -59,6 +64,7 @@ fn test_cleanable() {
     let seq  = "AATNGGCC";
     let qual = "#ABCDE!!";
     let mut cleanable = Seq::new(&id,&seq,&qual);
+    cleanable.set_high_quality_thresholds();
     
     cleanable.lower_ambiguity_q();
     cleanable.trim();
@@ -274,6 +280,24 @@ impl Seq {
         Some(-10.0 * mean_error.log10())
     }
 
+    // This is how we'll move from the Cleanable constructor to just Seq.
+    /// Set thresholds for high-quality sequence filtering.
+    /// Standards set are HIGH_QUALITY_MIN_AVG_QUAL, HIGH_QUALITY_MIN_LENGTH, HIGH_QUALITY_MIN_TRIM_QUAL
+    pub fn set_high_quality_thresholds(&mut self) {
+        self.thresholds.insert(
+            "min_avg_qual".to_string(),
+            HIGH_QUALITY_MIN_AVG_QUAL
+        );
+        self.thresholds.insert(
+            "min_length".to_string(),
+            HIGH_QUALITY_MIN_LENGTH
+        );
+        self.thresholds.insert(
+            "min_trim_qual".to_string(),
+            HIGH_QUALITY_MIN_TRIM_QUAL
+        );
+    }
+
     /* TODO
     /// Write one FASTQ record, including its final newline. E.g.,
     /// 
@@ -303,8 +327,6 @@ impl Seq {
 
 /// A sequence that can be cleaned
 pub trait Cleanable{
-    /// new sequence object
-    fn new (id: &str, seq: &str, qual: &str) -> Seq;
     /// Make a blank sequence object.
     fn blank () -> Seq;
     /// Determine if it is a blank sequence.
@@ -326,21 +348,6 @@ pub trait Cleanable{
 }
 
 impl Cleanable for Seq {
-    /// Make a new cleanable sequence object
-    fn new (id: &str, seq: &str, qual: &str) -> Seq{
-        let mut thresholds = HashMap::new();
-        thresholds.insert("min_avg_qual".to_string(),20.0);
-        thresholds.insert("min_length".to_string(),100.0);
-        thresholds.insert("min_trim_qual".to_string(),20.0);
-
-        return Seq{
-            id:     Self::sanitize_id(id),
-            seq:    chomp(seq).to_string(),
-            qual:   chomp(qual).to_string(),
-            pairid: String::new(),
-            thresholds: thresholds,
-        };
-    }
     /// Make a blank sequence object.
     fn blank () -> Seq{
         return Seq::new("","","");
@@ -413,27 +420,28 @@ impl Cleanable for Seq {
 
     /// Reports bool whether the read passes thresholds.
     fn is_high_quality(&mut self) -> bool {
-        // fail if seq len is short
-        let min_length = self.thresholds.get(&"min_length".to_string()).expect("min_length does not look like a number");
-        let seq_len = self.seq.len() as f32;
-        if seq_len < *min_length {
-            //.parse::<i32>().unwrap();
+        let min_length = self.thresholds
+            .get("min_length")
+            .copied()
+            .unwrap_or(0.0);
+
+        let min_qual = self.thresholds
+            .get("min_avg_qual")
+            .copied()
+            .unwrap_or(0.0);
+
+        if (self.len() as f32) < min_length {
             return false;
         }
 
-        let mut total_qual = 0;
-        for qual in self.qual.chars() {
-            total_qual += qual as u32;
-        }
-
-        // fail if qual is low
-        let avg_qual = (total_qual as f32/seq_len) - 33.0;
-        let min_qual = self.thresholds.get(&"min_avg_qual".to_string()).expect("min_avg_qual does not look like a number");
-        if avg_qual < *min_qual {
+        if !self.has_matching_lengths() {
             return false;
         }
 
-        return true;
+        match self.phred_of_mean_error() {
+            Some(avg) => avg + 1e-12 >= min_qual as f64,
+            None => false,
+        }
     }
 
     fn to_string(&self) -> String {
