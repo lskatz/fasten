@@ -1,8 +1,42 @@
 #!/bin/bash
 
 set -e
+set -o pipefail
 
 INPUT=testdata/four_reads.pe.fastq;
+
+# Test that trimming preserves FASTQ identifiers
+original_ids=$(perl -lane 'print $F[0] if $. % 4 == 1' "$INPUT")
+trimmed_ids=$(
+  ./target/debug/fasten_trim --first-base 3 < "$INPUT" |
+    perl -lane 'print $F[0] if $. % 4 == 1'
+)
+if [ "$original_ids" != "$trimmed_ids" ]; then
+  echo "ERROR: fasten_trim changed FASTQ identifiers" >&2
+  exit 1
+fi
+
+# FASTQ structural integrity test
+./target/debug/fasten_trim --first-base 3 < "$INPUT" |
+  perl -lne '
+    if ($. % 4 == 1) {
+      die "Missing \@ at line $.\n" unless /^\@/;
+    }
+    elsif ($. % 4 == 2) {
+      $length = length($_);
+    }
+    elsif ($. % 4 == 3) {
+      die "Missing + at line $.\n" unless /^\+/;
+    }
+    elsif ($. % 4 == 0) {
+      die "Sequence/quality length mismatch at line $.\n"
+        unless length($_) == $length;
+    }
+    END {
+      die "No FASTQ records\n" unless $.;
+      die "Incomplete FASTQ record\n" if $. % 4;
+    }
+  '
 
 # Verify that FASTQ identifiers retain their leading @
 ./target/debug/fasten_trim < "$INPUT" | \

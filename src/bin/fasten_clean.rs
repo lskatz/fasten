@@ -41,6 +41,7 @@ use fasten::fasten_base_options;
 use fasten::fasten_base_options_matches;
 use fasten::io::fastq;
 //use fasten::logmsg;
+use fasten::io::seq::format_fastq;
 
 fn main(){
     let mut opts = fasten_base_options();
@@ -123,11 +124,11 @@ fn main(){
 
         if passed {
             for i in 0..trimmed_seqs.len() {
-                println!("@{}\n{}\n+\n{}",
-                         &trimmed_ids[i],
-                         &trimmed_seqs[i],
-                         &trimmed_quals[i],
-                         );
+                println!("{}", format_fastq(
+                    &trimmed_ids[i],
+                    &trimmed_seqs[i],
+                    &trimmed_quals[i],
+                ));
             }
         }
 

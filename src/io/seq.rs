@@ -38,6 +38,47 @@ fn test_sanitize_id() {
     assert_eq!(Seq::sanitize_id("@\n\n  MY_ID  \n"), "MY_ID");
 }
 
+#[test]
+/// Testing if several different fastq entries format 
+/// correctly with the format_fastq() function
+fn test_format_fastq() {
+    // An unexciting read
+    assert_eq!(
+        format_fastq("read1/1", "ACGT", "IIII"),
+        "@read1/1\nACGT\n+\nIIII"
+    );
+    // An unexciting read with slightly different bases/quals
+    assert_eq!(
+        format_fastq("read1/1", "ACGGT", "II#II"),
+        "@read1/1\nACGGT\n+\nII#II"
+    );
+
+    // Identifier with metadata
+    assert_eq!(
+        format_fastq("read1/1 trimmed_left=2", "GT", "II"),
+        "@read1/1 trimmed_left=2\nGT\n+\nII"
+    );
+
+    // Trailing newlines from read_line()
+    assert_eq!(
+        format_fastq("read1/1", "ACGT\n", "IIII\n"),
+        "@read1/1\nACGT\n+\nIIII"
+    );
+
+    // Windows line endings
+    assert_eq!(
+        format_fastq("read1/1", "ACGT\r\n", "IIII\r\n"),
+        "@read1/1\nACGT\n+\nIIII"
+    );
+}
+#[test]
+/// See if we can format a read and it comes back the same way
+fn test_fastq_round_trip() {
+    let fastq = "@read1/1\nACGT\n+\nIIII";
+    let seq = Seq::from_str(fastq);
+
+    assert_eq!(seq.to_string(), fastq);
+}
 
 /// A sequence struct that contains the ID, sequence, and quality cigar line
 #[derive(Debug)]
