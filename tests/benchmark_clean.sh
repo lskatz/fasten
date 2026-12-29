@@ -9,7 +9,7 @@ export PATH=$thisDir/../target/release:$PATH
 
 # This is a very fast command and so for this one command,
 # let's increase the magnitude of tests.
-more_runs=$(($num_runs * 10))
+more_runs=$(($num_runs * 1))
 
 hyperfine --export-json=$reportsDir/clean.json --warmup 2 --shell $SHELL --runs $more_runs \
   -n "fasten_clean" "cat $large_R1 | fasten_clean --min-length 0 --min-trim-quality 5" \
