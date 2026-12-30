@@ -1,6 +1,6 @@
 FROM rust:bookworm as builder 
 
-ARG SOFTWARE_VER="0.7.2"
+ARG SOFTWARE_VER="0.9.12"
 
 LABEL base.image="alpine-3.14"
 LABEL dockerfile.version="1"

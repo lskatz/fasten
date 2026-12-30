@@ -2,7 +2,6 @@ use std::io;
 use std::io::prelude::*;
 use std::io::BufReader;
 use io::seq::Seq;
-use io::seq::Cleanable;
 
 use regex::Regex;
 

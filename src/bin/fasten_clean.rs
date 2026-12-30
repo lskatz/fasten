@@ -35,12 +35,13 @@ extern crate getopts;
 extern crate fasten;
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, BufWriter, Write};
 
 use fasten::fasten_base_options;
 use fasten::fasten_base_options_matches;
 use fasten::io::fastq;
 //use fasten::logmsg;
+use fasten::io::seq::Seq;
 
 fn main(){
     let mut opts = fasten_base_options();
@@ -60,7 +61,7 @@ fn main(){
             .expect("ERROR: min-length is not an integer");
     }
 
-    let mut min_avg_qual :f32 = 0.0;
+    let mut min_avg_qual :f64 = 0.0;
     if matches.opt_present("min-avg-quality") {
         min_avg_qual = matches.opt_str("min-avg-quality")
             .expect("ERROR: could not read the minimum average quality parameter")
@@ -94,82 +95,62 @@ fn main(){
     let fastq_reader = fastq::FastqReader::new(my_buffer);
     let fastq_iter = fastq_reader.into_iter();
 
-    let mut trimmed_ids  :Vec<String> = vec![];
-    let mut trimmed_seqs :Vec<String> = vec![];
-    let mut trimmed_quals:Vec<String> = vec![];
-    for seq in fastq_iter {
-        // trim
-        let (seq_trimmed, qual_trimmed) = trim(&seq.seq, &seq.qual, min_trim_qual);
-        trimmed_ids.push(seq.id);
-        trimmed_seqs.push(seq_trimmed);
-        trimmed_quals.push(qual_trimmed);
+    // Buffer fastq output to reduce system calls
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
 
-        if paired_end && trimmed_seqs.len() < 2 {
+    // Process either one read or one pair at a time.
+    let group_size = if paired_end { 2 } else { 1 };
+    let mut reads: Vec<Seq> = Vec::with_capacity(group_size);
+
+    for mut read in fastq_iter {
+        // Trim sequence and quality together
+        read.trim_quality(min_trim_qual);
+
+        // Collect the read and potentially wait for its mate
+        reads.push(read);
+        if reads.len() < group_size {
             continue;
         }
 
-        // ensure that we pass min qual and length for all reads
-        let mut passed = true;
-        for q_str in &trimmed_quals {
-            if avg_quality(&q_str) < min_avg_qual {
-                passed = false;
-                break;
+        // Every read in the group must pass all filters.
+        let passed = reads.iter().all(|read| {
+            // Discard if either of the reads is empty esp from trimming
+            if read.is_empty() {
+                return false;
             }
-            if q_str.len() < min_length {
-                passed = false;
-                break;
+            // Check min length
+            if read.len() < min_length {
+                return false;
             }
-        }
 
+            // Check average quality after trimming.
+            match read.phred_of_mean_error() {
+                // Return true (passing) if the average quality is over zero
+                // but at least 1e-12 given rounding errors
+                Some(avg) => avg + 1e-12 >= min_avg_qual,
+                None => false,
+            }
+        });
+        
+        // Output the entire group only if all reads passed.
         if passed {
-            for i in 0..trimmed_seqs.len() {
-                println!("@{}\n{}\n+\n{}",
-                         &trimmed_ids[i],
-                         &trimmed_seqs[i],
-                         &trimmed_quals[i],
-                         );
+            for read in &reads {
+                read.write_fastq(&mut writer)
+                    .expect("ERROR: Could not write FASTQ record");
             }
         }
 
-        // Before we end the loop, we still need to clear our sequence
-        // buffer.
-        trimmed_ids.clear();
-        trimmed_seqs.clear();
-        trimmed_quals.clear();
+        // Clear the buffer for the next set of read(s)
+        reads.clear();
     }
 
-}
-
-/// Determine average quality of a qual cigar string,
-/// e.g., let q:f32 = avg_quality("AABC!...")
-fn avg_quality(qual: &str) -> f32 {
-    let total :u32 = qual.as_bytes().iter().map(|&qual_char| qual_char as u32).sum();
-    let avg = (total as f32 / qual.len() as f32) - 33.0;
-    return avg;
-}
-
-/// Trim the ends of reads with low quality
-fn trim(seq: &String, qual: &String, min_qual: u8) -> (String,String) {
-    let offset_min_qual = min_qual + 33;
-    let qual_bytes = qual.as_bytes();
-    
-    // 5'
-    let trim5 = qual_bytes.iter().position(|&q| q >= offset_min_qual).unwrap_or(0);
-    // 3'
-    let trim3 = qual_bytes
-        .iter()
-        .rposition(|&q| q >= offset_min_qual).unwrap_or(qual_bytes.len() - 1) + 1;
-
-    let new_seq :String;
-    let new_qual:String;
-    
-    if trim5 >= trim3 {
-        new_seq = String::new();
-        new_qual= String::new();
-    } else {
-        new_seq  =  seq[trim5..trim3].to_string();
-        new_qual = qual[trim5..trim3].to_string();
+    // Detect an incomplete final pair
+    if !reads.is_empty() { 
+        panic!("ERROR: Missing mate for read {}", reads[0].id);
     }
-    return(new_seq,new_qual);
+
+    writer.flush().expect("ERROR: Could not flush fastq output to stdout");
+
 }
 
