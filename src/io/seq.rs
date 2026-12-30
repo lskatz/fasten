@@ -31,6 +31,56 @@ const HIGH_QUALITY_MIN_LENGTH: f32 = 100.0;
 const HIGH_QUALITY_MIN_TRIM_QUAL: f32 = 20.0;
 
 #[test]
+/// Preserve MiSeq identifiers and internal header metadata.
+fn test_miseq_identifier() {
+    let id = "@SIM:1:FCX:1:15:6329:1045 1:N:0:2";
+
+    let read = Seq::new(id, "ACGT", "IIII");
+
+    assert_eq!(
+        read.id,
+        "SIM:1:FCX:1:15:6329:1045 1:N:0:2"
+    );
+
+    assert_eq!(
+        read.to_string(),
+        "@SIM:1:FCX:1:15:6329:1045 1:N:0:2\nACGT\n+\nIIII"
+    );
+}
+
+#[test]
+/// Normalize FASTQ headers and remove redundant plus-line metadata.
+fn test_fastq_normalization() {
+    let fastq = concat!(
+        "@read1  sample:A:B  \r\n",
+        "ACGT\r\n",
+        "+read1  sample:A:B  \r\n",
+        "IIII\r\n"
+    );
+
+    let read = Seq::from_str(fastq);
+
+    // Preserve internal whitespace but remove trailing whitespace.
+    assert_eq!(read.id, "read1  sample:A:B");
+
+    // Discard the optional repeated identifier on the plus line.
+    assert_eq!(
+        read.to_string(),
+        "@read1  sample:A:B\nACGT\n+\nIIII"
+    );
+}
+
+#[test]
+/// Remove line endings without removing other whitespace.
+fn test_chomp() {
+    assert_eq!(chomp("ACGT\n"), "ACGT");
+    assert_eq!(chomp("ACGT\r\n"), "ACGT");
+    assert_eq!(chomp("ACGT  \n"), "ACGT  ");
+    assert_eq!(chomp("  ACGT\t\r\n"), "  ACGT\t");
+    assert_eq!(chomp(""), "");
+}
+
+#[test]
 /// Verify consistent FASTQ serialization across output methods.
 fn test_fastq_serialization() {
     let read = Seq::new("read1", "ACGT", "IIII");
@@ -263,8 +313,11 @@ impl Seq {
     pub fn has_valid_qualities(&self) -> bool {
         self.qual.bytes().all(|q| (33..=126).contains(&q))
     }
-    /// Read an identifier and return a cleaned version,
-    /// e.g., removing @ in a fastq identifier.
+    /// Read an identifier and return a cleaned version
+    /// while preserving internal whitespace, colons, and other metadata,
+    /// e.g., removing @ in a fastq identifier
+    /// or, e.g., removing trailing whitespace which does
+    /// not have any meaning and would take extra space.
     pub fn sanitize_id(id: &str) -> String {
         id.strip_prefix('@').unwrap_or(id).trim().to_string()
     }
@@ -525,9 +578,11 @@ impl fmt::Display for Seq {
 }
 
 /// Remove trailing line endings without allocating another string.
-/// This is just like the perl function chomp.
+/// This is just like the perl function chomp except that
+/// perl would remove just one trailing whitespace recognized as the newline 
+/// character and this function removes all trailing newline characters 
 #[inline]
-fn chomp(s: &str) -> &str {
+pub fn chomp(s: &str) -> &str {
     s.trim_end_matches(&['\r', '\n'][..])
 }
 
