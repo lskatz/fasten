@@ -30,150 +30,288 @@
 //!
 //! ```
 //!
-//! The fields will be found on the defline of the sequence and include:
+//! # Inspection annotations
 //!
-//!| key | type  | example | note   |
-//!| --- | ----- | ------- | ------ |
-//!| id-at | boolean (1 or 0) | id-at:1 | Whether or not the `@` was first character, first line | 
-//!| seq-invalid-chars | string | seq-invalid-chars:$$% | |
-//!| qual-invalid-chars | string | qual-invalid-chars:[< | |
-//!| seq-length | int | seq-length:100 | |
-//!| id-plus | boolean | id-plus:1 | Whether or not the `+` was first character, 3rd line |
-//!| avg-qual | float | avg-qual:17.52 | |
-//!| qual-length | int | qual-length:100 | Length of the quality score line |
+//! Inspection annotations are appended to the FASTQ identifier as
+//! whitespace-delimited key-value pairs.
 //!
+//! Existing Fasten inspection annotations are removed before new
+//! annotations are calculated. Other identifier metadata is retained.
 //!
-
-// TODO add points that were validated into the sequence deflines: length, is-paired, seq-regex=1, and anything else
+//! Repeated inspection with the same options should produce identical
+//! output.
+//!
+//! | Key | Type | Example | Description |
+//! | --- | ---- | ------- | ----------- |
+//! | id-at | integer | 1 | Whether the original identifier begins with `@` (1 = yes, 0 = no). |
+//! | seq-length | integer | 100 | Observed sequence length in bytes, including invalid characters. |
+//! | seq-invalid-chars | string | `1%202` | Nonalphabetic sequence characters, in order of occurrence. |
+//! | id-plus | integer | 1 | Whether the original third line begins with `+` (1 = yes, 0 = no). |
+//! | qual-invalid-chars | string | `%20` | Quality characters outside the printable Phred+33 range. |
+//! | avg-qual | float | 20.93 | Arithmetic mean Phred quality, rounded to two decimal places. |
+//! | qual-length | integer | 100 | Observed quality string length in bytes. |
+//! | read-pair | integer | 1 | Read position in the input (1 = single-end or R1, 2 = R2). |
+//!
+//! An average quality of -1.00 indicates an empty or invalid quality
+//! string. Empty invalid-character fields indicate that no invalid
+//! characters were detected.
+//!
+//! ## Percent encoding
+//!
+//! The `seq-invalid-chars` and `qual-invalid-chars` annotation values
+//! use URI-style percent encoding to prevent invalid characters from
+//! interfering with whitespace-delimited FASTQ metadata.
+//!
+//! Whitespace, control characters, literal percent signs and non-ASCII
+//! bytes are represented as `%HH`, where HH is the uppercase hexadecimal
+//! representation of a UTF-8 byte.
+//!
+//! Other printable ASCII characters are preserved.
+//!
+//! | Character | Encoded representation |
+//! | --------- | ---------------------- |
+//! | Space | `%20` |
+//! | Tab | `%09` |
+//! | Percent sign | `%25` |
+//! | Colon | `:` |
+//! | Plus sign | `+` |
+//! | é | `%C3%A9` |
+//!
+//! For example, the invalid characters in the sequence `AC1 2GT`
+//! produce the annotation `seq-invalid-chars:1%202`.
+//!
+//! Decode annotation values exactly once. A literal `%20` is encoded
+//! as `%2520` and must decode back to the three characters `%20`.
+//!
+//! Percent encoding applies only to invalid-character annotations.
+//! The original sequence, quality string and unrelated identifier
+//! metadata are not percent encoded.
+//!
+//! ## FASTQ normalization
+//!
+//! Trailing identifier whitespace and optional metadata following a
+//! valid `+` marker are removed. Malformed FASTQ markers are preserved
+//! for subsequent inspection.
 
 extern crate getopts;
 extern crate fasten;
 extern crate regex;
-use std::fs::File;
-//use std::io::BufReader;
-use std::io::{BufRead,BufReader};
+
+use std::io::{self, BufRead, BufWriter, Write};
+use std::fmt::Write as _;
 
 use regex::Regex;
 
 use fasten::fasten_base_options;
 use fasten::fasten_base_options_matches;
+use fasten::io::inspection::strip_inspections;
+use fasten::io::seq::{chomp, Seq};
 
-fn main(){
+fn main() -> io::Result<()> {
     let opts = fasten_base_options();
-    // Options specific to this script
-    // opts.optflag("","paired-end","The reads are interleaved paired-end");
 
-    let matches = fasten_base_options_matches("Marks up your reads with useful information like read length", opts);
+    let matches = fasten_base_options_matches(
+        "Marks up your reads with useful information like read length",
+        opts,
+    );
 
-    let lines_per_read :u8 ={
-        if matches.opt_present("paired-end") {
-            8
-        }else{
-            4
-        }
-    };
-    
-    // If there is a match on these, then mark invalid.
-    // In other words, we are looking for a pattern that
-    // is NOT the target seq or qual
-    let seq_regex = Regex::new(r"[^a-zA-Z]").expect("malformed seq regex");
-    //let qual_regex= Regex::new(r"[^!-Za-z]").expect("malformed qual regex");
-    let qual_regex= Regex::new(r"\s").expect("malformed qual regex");
+    let paired_end = matches.opt_present("paired-end");
 
-    validate_reads(lines_per_read, seq_regex, qual_regex);
+    // Lock stdin and buffer stdout for streaming FASTQ processing.
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+
+    let mut input = stdin.lock();
+    let mut output = BufWriter::new(stdout.lock());
+
+    inspect_reads(&mut input, &mut output, paired_end)?;
+
+    output.flush()?;
 
     if matches.opt_present("verbose") {
-        fasten::logmsg("These reads have been validated!");
+        fasten::logmsg("Finished inspecting reads");
+    }
+
+    Ok(())
+}
+
+/// Read one FASTQ line into a reusable string buffer.
+///
+/// Return the number of bytes consumed, including line endings.
+/// A return value of zero indicates end of input.
+/// Retains allocated capacity and preserves potentially invalid whitespace for inspection.
+fn read_field<R: BufRead>(
+    input: &mut R,
+    buffer: &mut String,
+) -> io::Result<usize> {
+    buffer.clear();
+
+    let bytes_read = input.read_line(buffer)?;
+
+    // Remove line endings without reallocating the buffer.
+    let content_length = chomp(buffer).len();
+    buffer.truncate(content_length);
+
+    Ok(bytes_read)
+}
+
+/// Collect invalid characters in their original order.
+///
+/// Percent-encode whitespace, control characters, percent signs,
+/// and non-ASCII bytes to preserve whitespace-delimited annotations.
+fn collect_invalid_chars(
+    text: &str,
+    invalid_regex: &Regex,
+    buffer: &mut String,
+) {
+    buffer.clear();
+
+    for matched in invalid_regex.find_iter(text) {
+        for byte in matched.as_str().bytes() {
+            if byte.is_ascii_graphic() && byte != b'%' {
+                buffer.push(byte as char);
+            } else {
+                write!(buffer, "%{:02X}", byte)
+                    .expect("Could not percent-encode character");
+            }
+        }
     }
 }
 
-/// marks up reads from stdin
-fn validate_reads(lines_per_read: u8, seq_regex: regex::Regex, qual_regex: regex::Regex) {
-    let my_file = File::open("/dev/stdin").expect("Could not open file");
-    let mut my_buffer = BufReader::new(my_file);
+/// Inspect FASTQ records and annotate their identifiers.
+///
+/// Process one read at a time, reusing allocated buffers
+/// throughout the input stream.
+fn inspect_reads<R: BufRead, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    paired_end: bool,
+) -> io::Result<()> {
+    // Compile regular expressions once for the input stream.
 
-    let mut id   = String::new();
-    let mut seq  = String::new();
-    let mut plus = String::new();
-    let mut qual = String::new();
+    // Preserve the existing sequence validation criterion:
+    // uppercase and lowercase ASCII letters are accepted.
+    let seq_regex = Regex::new(r"[^a-zA-Z]")
+        .expect("Malformed sequence regex");
 
-    let mut i :u64 = 0;
-    loop{
+    // Accept printable Phred+33 quality characters (Q0 through Q93).
+    let qual_regex = Regex::new(r"[^\x21-\x7E]")
+        .expect("Malformed quality regex");
 
-        id.clear();
-        if my_buffer.read_line(&mut id).expect("Cannot read new line") == 0 {
+    // Preserve original FASTQ markers for inspection.
+    let mut header_line = String::new();
+    let mut plus_line = String::new();
+
+    // Reuse the sequence and quality buffers across records.
+    let mut read = Seq::blank();
+
+    // Reuse the invalid-character annotation buffers.
+    let mut invalid_seq_chars = String::new();
+    let mut invalid_qual_chars = String::new();
+
+    // Single-end reads are always R1.
+    // Interleaved paired-end reads alternate between R1 and R2.
+    let mut read_pair: u8 = 1;
+
+    loop {
+        // Stop when there are no more FASTQ identifiers.
+        if read_field(input, &mut header_line)? == 0 {
             break;
         }
 
-        seq.clear();
-        my_buffer.read_line(&mut seq).expect("ERROR: failed to read 'seq' line");
-        plus.clear();
-        my_buffer.read_line(&mut plus).expect("ERROR: failed to read 'plus' line");
-        qual.clear();
-        my_buffer.read_line(&mut qual).expect("ERROR: failed to read 'qual' line");
-        id   = id.trim().to_string();
-        seq  = seq.trim().to_string();
-        plus = plus.trim().to_string();
-        qual = qual.trim().to_string();
+        // Missing trailing fields remain empty so that inspection
+        // can report them to fasten_repair.
+        read_field(input, &mut read.seq)?;
+        read_field(input, &mut plus_line)?;
+        read_field(input, &mut read.qual)?;
 
-        // Test ID
-        if id.chars().nth(0).unwrap() == '@' {
-            id = format!("{} id-at:1", &id);
+        // Examine the original FASTQ markers before normalization.
+        let id_at = header_line.starts_with('@');
+        let id_plus = plus_line.starts_with('+');
+
+        // Remove existing Fasten annotations while retaining
+        // sequencing-machine identifiers and unrelated metadata.
+        let original_id = strip_inspections(&header_line);
+
+        // Identify invalid sequence characters.
+        collect_invalid_chars(
+            &read.seq,
+            &seq_regex,
+            &mut invalid_seq_chars,
+        );
+
+        // Use the shared Seq implementation for average quality.
+        // Retain arithmetic mean Phred until H4.
+        let avg_qual = read.arithmetic_mean_phred();
+
+        // The average quality calculation already checks quality
+        // validity. Run the regex only when individual invalid
+        // characters need to be identified.
+        if avg_qual.is_none() {
+            collect_invalid_chars(
+                &read.qual,
+                &qual_regex,
+                &mut invalid_qual_chars,
+            );
         } else {
-            id = format!("{} id-at:0", &id);
+            invalid_qual_chars.clear();
         }
 
-        // Test Seq
-        id = format!("{} seq-length:{}", &id, seq.len());
-        let mut illegal_seq_chars:String = String::new();
-        if seq_regex.is_match(&seq) {
-            for cap in seq_regex.captures_iter(&seq) {
-                illegal_seq_chars.push_str(&cap[0]);
-            }
-        }
-        id = format!("{} seq-invalid-chars:{}", &id, &illegal_seq_chars);
+        // Use a negative sentinel when quality is unavailable.
+        let reported_avg_qual = avg_qual.unwrap_or(-1.0);
 
-        // Test plus
-        if plus.chars().nth(0).unwrap() == '+' {
-            id = format!("{} id-plus:1", &id);
+        // Remove optional plus-line metadata, but preserve
+        // malformed markers for subsequent inspection.
+        let output_plus = if id_plus {
+            "+"
         } else {
-            id = format!("{} id-plus:0", &id);
-        }
-
-        // Test qual
-        let mut illegal_qual_chars:String = String::new();
-        if qual_regex.is_match(&qual) {
-            for cap in qual_regex.captures_iter(&qual) {
-                illegal_qual_chars.push_str(&cap[0]);
-            }
-        }
-        id = format!("{} qual-invalid-chars:{}", &id, &illegal_qual_chars);
-
-        // quality score regex
-        let mut qual_total :usize = 0;
-        for q in qual.chars() {
-            qual_total += q as usize;
-        }
-        let avg_qual :f32 = {
-            if qual.len() == 0 {
-                -1.0
-            } else {            
-                qual_total as f32 / qual.len() as f32 - 33.0
-            }
+            plus_line.as_str()
         };
-        id = format!("{} avg-qual:{:.2}", &id, avg_qual);
-        id = format!("{} qual-length:{}", &id, qual.len());
 
-        let mut read_pair:u8 = ((i as u64 % lines_per_read as u64) + 1) as u8;
-        if read_pair > 1 {
-            read_pair = 2;
+        // Removing interspersed annotations must not accidentally
+        // turn a misplaced @ into a valid leading marker.
+        if !id_at && original_id.starts_with('@') {
+            output.write_all(b" ")?;
         }
-        id = format!("{} read-pair:{}", &id, &read_pair);
 
-        i += 4;
+        // Write the annotated FASTQ record in one formatting
+        // operation without constructing an intermediate string.
+        writeln!(
+            output,
+            concat!(
+                "{} id-at:{}",
+                " seq-length:{}",
+                " seq-invalid-chars:{}",
+                " id-plus:{}",
+                " qual-invalid-chars:{}",
+                " avg-qual:{:.2}",
+                " qual-length:{}",
+                " read-pair:{}",
+                "\n{}\n{}\n{}"
+            ),
+            original_id,
+            u8::from(id_at),
+            read.len(),
+            invalid_seq_chars,
+            u8::from(id_plus),
+            invalid_qual_chars,
+            reported_avg_qual,
+            read.qual.len(),
+            read_pair,
+            read.seq,
+            output_plus,
+            read.qual,
+        )?;
 
-        println!("{}\n{}\n{}\n{}", id, seq, plus, qual);
+        // Advance to the next mate for paired-end input.
+        read_pair = if paired_end && read_pair == 1 {
+            2
+        } else {
+            1
+        };
     }
+
+    Ok(())
 }
 
 
